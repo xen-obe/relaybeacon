@@ -1,0 +1,39 @@
+name: CI
+
+"on": [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check local file exclusions
+        shell: bash
+        run: |
+          for path in watchdog.env watchdog.env.local watchdog.lock watchdog.err watchdog.jsonl \
+            relay_beacon.env relay_beacon.lock relay_beacon.err relay_beacon.jsonl \
+            config.json .env watchdog.sqlite3 watchdog.sqlite3-wal relay_beacon.sqlite3-shm
+          do
+            git check-ignore -q --no-index -- "$path" || exit 1
+          done
+          test -z "$(git ls-files -- '*.env' '*.env.*' '.env' '.env.*' 'config.json' \
+            '*.sqlite3' '*.sqlite3-*' '*.db' '*.db-*' '*.err' '*.jsonl')"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - run: python3 -B -W error::ResourceWarning -m unittest discover -s tests -v
+
+      - run: python3 -B -m relay_beacon --config config.example.json --json check
