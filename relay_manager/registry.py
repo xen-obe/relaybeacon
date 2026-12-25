@@ -1,0 +1,333 @@
+import os
+import re
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from urllib.parse import quote
+
+from relay_beacon.config import (
+    host_identity,
+    integer,
+    protected_hosts,
+    require,
+    valid_id,
+    validate,
+)
+from relay_beacon.store import database, fetch, transaction
+
+
+@dataclass(frozen=True)
+class Provider:
+    name: str
+    endpoint: str
+    env: str
+    models: dict[str, str]
+    limit: int
+
+    @property
+    def access_mode(self):
+        return 'proxy_enabled' if self.models else 'monitor_only'
+
+    @property
+    def tag(self):
+        return quote(self.name, safe='')
+
+    @property
+    def profile(self):
+        return 'relay-' + self.name
+
+
+@dataclass(frozen=True)
+class Registry:
+    sites: tuple[Provider, ...]
+    token_env: str | None
+    port: int
+    global_limit: int
+    max_body_bytes: int
+    timeout_seconds: int
+    failure_threshold: int
+    cooldown_seconds: int
+
+    @property
+    def client_env(self):
+        if self.token_env:
+            return self.token_env
+
+        used = {
+            s.env.upper()
+            for s in self.sites
+        }
+
+        name = 'RELAY_LOCAL_PLACEHOLDER'
+
+        while name in used:
+            name += '_'
+
+        return name
+
+    def check_public(self, keys):
+        require(
+            valid_id(self.client_env, keys),
+            'local_token_env',
+        )
+
+        for site in self.sites:
+            for value in (
+                site.name,
+                site.endpoint,
+                site.env,
+                site.tag,
+                site.profile,
+                *site.models,
+                *site.models.values(),
+            ):
+                require(
+                    valid_id(value, keys),
+                    'provider',
+                )
+
+    def candidates(self, model, tag=None):
+        return [
+            s for s in self.sites
+            if model in s.models
+            and (tag is None or tag == s.tag)
+        ]
+
+
+def secret(env):
+    value = os.getenv(env, '')
+
+    return (
+        value
+        if value
+        and value.isascii()
+        and value.isprintable()
+        and ' ' not in value
+        else None
+    )
+
+
+def verified(value):
+    if not isinstance(value, str):
+        return False
+
+    try:
+        stamp = datetime.fromisoformat(value)
+
+        return (
+            stamp.utcoffset() is not None
+            and stamp <= datetime.now(timezone.utc)
+        )
+
+    except (ValueError, OverflowError):
+        return False
+
+
+def permitted(rule, site, keys):
+    protocols = rule.get('allowed_protocols')
+    allowed = rule.get('allowed_models')
+    mapping = rule.get('model_map')
+
+    if not (
+        rule.get('access_mode') == 'proxy_enabled'
+        and rule.get('forwarding_allowed') is True
+        and rule.get('endpoint') == site['endpoint']
+        and valid_id(rule.get('policy_source'), keys)
+        and verified(rule.get('verified_at'))
+        and isinstance(protocols, list)
+        and 'responses' in protocols
+        and all(valid_id(x, keys) for x in protocols)
+        and isinstance(allowed, list)
+        and allowed
+        and all(
+            valid_id(x, keys) and '*' not in x
+            for x in allowed
+        )
+        and isinstance(mapping, dict)
+    ):
+        return {}
+
+    return {
+        k: v for k, v in mapping.items()
+        if valid_id(k, keys)
+        and '*' not in k
+        and isinstance(v, str)
+        and v in allowed
+    }
+
+
+def registry(beacon, opts):
+    sites, keys, _, _ = validate(beacon)
+
+    bounds = {
+        'port': (8765, 65535),
+        'global_limit': (8, 256),
+        'max_body_bytes': (2**20, 16 * 2**20),
+        'timeout_seconds': (60, 600),
+        'failure_threshold': (3, 100),
+        'cooldown_seconds': (30, 86400),
+    }
+
+    require(
+        isinstance(opts, dict)
+        and set(opts) <= set(bounds) | {
+            'providers',
+            'local_token_env',
+        },
+        'manager',
+    )
+
+    settings = {
+        k: integer(
+            opts.get(k, default),
+            1,
+            high,
+            k,
+        )
+        for k, (default, high) in bounds.items()
+    }
+
+    token = opts.get('local_token_env')
+
+    if 'local_token_env' in opts:
+        require(
+            isinstance(token, str)
+            and re.fullmatch(
+                '[A-Za-z_][A-Za-z_0-9]*',
+                token,
+            )
+            and token.upper() not in {
+                s['api_key_env'].upper()
+                for s in sites
+            },
+            'local_token_env',
+        )
+
+        keys.append(os.getenv(token, ''))
+
+    # Recheck public configuration after adding the local token.
+    for i, site in enumerate(sites):
+        for field in (
+            'name',
+            'base_url',
+            'endpoint',
+            'api_key_env',
+        ):
+            require(
+                valid_id(site[field], keys),
+                f'sites[{i}].{field}',
+            )
+
+    rules = opts.get('providers', {})
+
+    require(
+        isinstance(rules, dict)
+        and set(rules) <= {
+            s['name'] for s in sites
+        },
+        'providers',
+    )
+
+    blocked = protected_hosts(sites)
+    result = []
+
+    for s in sites:
+        rule = rules.get(s['name'], {})
+
+        require(
+            isinstance(rule, dict)
+            and set(rule) <= {
+                'access_mode',
+                'forwarding_allowed',
+                'allowed_protocols',
+                'allowed_models',
+                'policy_source',
+                'verified_at',
+                'endpoint',
+                'model_map',
+                'concurrency',
+            },
+            'provider',
+        )
+
+        limit = integer(
+            rule.get('concurrency', 1),
+            1,
+            256,
+            'concurrency',
+        )
+
+        host = host_identity(s['endpoint'])
+
+        models = (
+            {}
+            if host in blocked
+            else permitted(rule, s, keys)
+        )
+
+        result.append(
+            Provider(
+                s['name'],
+                s['endpoint'],
+                s['api_key_env'],
+                models,
+                limit,
+            )
+        )
+
+    reg = Registry(
+        tuple(result),
+        token,
+        **settings,
+    )
+
+    reg.check_public(keys)
+
+    return reg
+
+
+def recommend(reg, model, path):
+    now = datetime.now(timezone.utc)
+    choices = []
+
+    with database(path, False) as db, transaction(db):
+        for site in reg.candidates(model):
+            if not secret(site.env):
+                continue
+
+            ref = dict(
+                name=site.name,
+                endpoint=site.endpoint,
+            )
+
+            rows = fetch(db, ref)
+            rank = 1
+
+            if rows:
+                row = rows[0]
+
+                age = (
+                    now - datetime.fromisoformat(row['time'])
+                ).total_seconds()
+
+                if 0 <= age <= 900:
+                    if (
+                        row['health'] == 'down'
+                        or row['models'] is None
+                        or site.models[model] not in row['models']
+                    ):
+                        continue
+
+                    rank = (
+                        0
+                        if row['health'] == 'healthy'
+                        else 2
+                    )
+
+            choices.append((rank, site))
+
+    return (
+        min(choices, key=lambda x: x[0])[1]
+        if choices
+        else None
+    )

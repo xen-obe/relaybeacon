@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Local configuration
+config.json
+config.local.json
+config.private.json
+
+# Credentials and environment files
+.env
+.env.*
+*.env
+*.env.*
+watchdog.env
+watchdog.env.*
+relay_beacon.env
+relay_beacon.env.*
+
+# SQLite databases and sidecar files
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+
+# Runtime logs and reports
+*.log
+*.err
+*.jsonl
+
+# Scheduler locks
+watchdog.lock
+relay_beacon.lock
+beacon.lock
+
+# Local editor and OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
