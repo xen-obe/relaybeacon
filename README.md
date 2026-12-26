@@ -2624,3 +2624,15 @@ python3 -B -W error::ResourceWarning \
 - 面板：`python3 -m relay_manager panel` 后打开 http://127.0.0.1:8766/ （只读，展示已保存快照与用量，不触发探测；另有 /api/status、/api/sites、/api/usage）。
 - 用量：`python3 -m relay_manager usage --by day`（或 `--by model`）。serve/panel/usage 默认共用 relay_usage.sqlite3，改路径时三者指定相同的 --usage-db。账本只统计已知 token，未知与零分开，不能直接作结算依据。
 - OpenHands 转发：配置示例指向 https://llm-proxy.app.all-hands.dev/v1，Key 从 OPENHANDS_API_KEY 读取，示例默认 monitor_only、forwarding_allowed: false。启用前须确认授权来源、核验时间、允许模型与映射，再改 forwarding_allowed。
+
+## Identity verification risk grading
+
+Availability, identity verification, and trusted-pool admission are independent.
+`system_fingerprint` is optional telemetry, not model identity proof; its
+absence or change alone is not an anomaly. Providers that disable standard
+APIs, restrict clients, offer no independent verification, yet claim a
+specific official model are graded CRITICAL / `verification_obstruction`,
+marked `identity_unverified`, kept out of the trusted pool, and monitored
+passively (B channel: no forwarding, no client spoofing). This is risk
+control, not proof of a fake model (`confirmed_fake` stays false without
+direct evidence). See `relay_manager/risk.py`.

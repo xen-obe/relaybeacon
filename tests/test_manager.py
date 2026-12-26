@@ -1909,3 +1909,24 @@ class LedgerPanel(unittest.TestCase):
         e.feed(b'event: response.failed\ndata: {"type":"response.failed","response":{"error":{"code":"invalid_api_key"}}}\n\n')
         self.assertEqual(e.result, 'UNKNOWN')
         self.assertEqual(e.confirmed_error, 'invalid_key')
+
+class RiskGradingTests(unittest.TestCase):
+    def test_keyruo_obstruction_is_critical_not_fake(self):
+        from relay_manager.risk import assess_provider
+        r = assess_provider("Keyruo", claimed_model="gpt-6.3-astra",
+                            chat_disabled=True, client_restricted=True,
+                            standard_api_allowed=False,
+                            independent_verification=False)
+        self.assertEqual(r["risk_level"], "critical")
+        self.assertEqual(r["risk_reason"], "verification_obstruction")
+        self.assertEqual(r["identity_status"], "unverified")
+        self.assertFalse(r["confirmed_fake"])
+        self.assertFalse(r["trusted_pool"])
+        self.assertIsNone(r["system_fingerprint"])
+
+    def test_missing_fingerprint_alone_is_not_anomaly(self):
+        from relay_manager.risk import assess_provider
+        r = assess_provider("Open", claimed_model="m",
+                            behavior_matches_baseline=True)
+        self.assertEqual(r["risk_level"], "low")
+        self.assertTrue(r["trusted_pool"])
