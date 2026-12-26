@@ -14,6 +14,12 @@
       "api_key_env": "PIRTEN_API_KEY",
       "policy": "interactive_only",
       "probe": "none"
+    },
+    {
+      "name": "openhands",
+      "base_url": "https://llm-proxy.app.all-hands.dev/v1",
+      "api_key_env": "OPENHANDS_API_KEY",
+      "probe": "none"
     }
   ]
 }

@@ -21,6 +21,10 @@ class Deadline(BaseException):
     pass
 
 
+class DeadlineUnavailable(RuntimeError):
+    pass
+
+
 def alarm(signum, frame):
     raise Deadline
 
@@ -29,7 +33,7 @@ def alarm(signum, frame):
 def hard_deadline(seconds):
     if (threading.current_thread() is not threading.main_thread()
             or signal.getitimer(signal.ITIMER_REAL)[0]):
-        raise RuntimeError
+        raise DeadlineUnavailable
     old = signal.signal(signal.SIGALRM, alarm)
     try:
         if seconds <= 0:
@@ -190,6 +194,9 @@ def request(site, key, kind, keys, end):
                 if body or not retry or i == 2 or time.monotonic() + delay >= end:
                     break
                 time.sleep(delay)
+    except DeadlineUnavailable:
+        p['detail'] = 'deadline_unavailable'
+        ids = None
     except Deadline:
         p.update(result='timeout', latency_ms=None, detail='deadline')
         ids = None

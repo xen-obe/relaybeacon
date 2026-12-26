@@ -2620,3 +2620,9 @@ python3 -B -W error::ResourceWarning \
 - 配置文件、数据库和 profile 目录应属于可信本地用户。
 
 已经确认的永久错误即使来自冷却前的请求，或随后传输中断，仍会暂停该站直到重启。传输日志可以同时显示 `UNKNOWN` 或 `client_gone`。
+
+## 三合一：面板 / 转发 / 用量账本
+
+- 面板：`python3 -m relay_manager panel` 后打开 http://127.0.0.1:8766/ （只读，展示已保存快照与用量，不触发探测；另有 /api/status、/api/sites、/api/usage）。
+- 用量：`python3 -m relay_manager usage --by day`（或 `--by model`）。serve/panel/usage 默认共用 relay_usage.sqlite3，改路径时三者指定相同的 --usage-db。账本只统计已知 token，未知与零分开，不能直接作结算依据。
+- OpenHands 转发：配置示例指向 https://llm-proxy.app.all-hands.dev/v1，Key 从 OPENHANDS_API_KEY 读取，示例默认 monitor_only、forwarding_allowed: false。启用前须确认授权来源、核验时间、允许模型与映射，再改 forwarding_allowed。

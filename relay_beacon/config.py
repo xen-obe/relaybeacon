@@ -3,7 +3,7 @@ import math
 import os
 import re
 
-from ipaddress import IPv6Address
+from ipaddress import IPv4Address, IPv6Address
 from urllib.parse import urlsplit
 
 
@@ -109,6 +109,12 @@ def normalize(url, path):
 
         if host and ':' in host:
             IPv6Address(host)
+        elif host and all(
+            re.fullmatch(r'[0-9]+|0x[0-9a-f]+', label)
+            for label in host.split('.')
+        ):
+            # Require canonical IPv4 so legacy numeric aliases cannot evade protection.
+            IPv4Address(host)
 
     except ValueError:
         raise ConfigError(path) from None

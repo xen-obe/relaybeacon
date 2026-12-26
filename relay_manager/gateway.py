@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import selectors
+import sqlite3
 import socket
 import ssl
 import threading
@@ -107,14 +108,15 @@ def model_parts(text):
 
 
 @contextmanager
-def watch(client, upstream, cancelled):
-    """Interrupt upstream I/O when the downstream goes away.
+def cancellation(client):
+    """Track downstream cancellation across all connection attempts.
 
     The request body has already been consumed. The gateway
     serves one request per connection and treats EOF, including
     a TCP write-side half-close, as cancellation.
     """
-    stop = threading.Event()
+    gone = threading.Event()
+    lock = threading.Lock()
 
     with selectors.DefaultSelector() as selector:
         selector.register(
@@ -122,63 +124,67 @@ def watch(client, upstream, cancelled):
             selectors.EVENT_READ,
         )
 
-        def monitor():
-            while not stop.is_set():
+        def cancelled():
+            # The pre-send check and monitor must not both recv()
+            # after observing the same readiness notification.
+            with lock:
+                if gone.is_set():
+                    return True
                 try:
-                    if selector.select(0):
-                        data = client.recv(65536)
-
-                        if not data:
-                            break
-
+                    if selector.select(0) and not client.recv(65536):
+                        gone.set()
                 except OSError:
-                    break
+                    gone.set()
+                return gone.is_set()
 
-                if stop.wait(0.05):
-                    return
+        yield cancelled
 
-            if not stop.is_set():
-                cancelled.set()
 
-                # Interrupt the underlying transport without
-                # performing an SSL unwrap in the monitor thread.
+@contextmanager
+def watch(upstream, cancelled):
+    """Interrupt upstream I/O when the downstream goes away."""
+    stop = threading.Event()
+
+    def monitor():
+        while not stop.is_set():
+            if cancelled():
+                # Interrupt the transport without an SSL unwrap.
                 with suppress(OSError):
-                    socket.socket.shutdown(
-                        upstream,
-                        socket.SHUT_RDWR,
-                    )
+                    socket.socket.shutdown(upstream, socket.SHUT_RDWR)
+                return
+            stop.wait(0.05)
 
-        thread = threading.Thread(
-            target=monitor,
-            name='relay-cancel',
-            daemon=True,
-        )
+    thread = threading.Thread(
+        target=monitor,
+        name='relay-cancel',
+        daemon=True,
+    )
+    thread.start()
 
-        thread.start()
-
-        try:
-            yield
-
-        finally:
-            stop.set()
-            thread.join()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
 
 
 def valid_stream(r):
     h = r.headers
+    codings = h.get_all('Content-Encoding', [])
 
+    return (
+        len(h.get_all('Content-Type', [])) == 1
+        and h.get_content_type() == 'text/event-stream'
+        and len(codings) <= 1
+        and (not codings or codings[0].strip(' \t').lower() == 'identity')
+        and valid_framing(r)
+    )
+
+
+def valid_framing(r):
+    h = r.headers
     lengths = h.get_all('Content-Length', [])
     encodings = h.get_all('Transfer-Encoding', [])
-
-    if (
-        len(h.get_all('Content-Type', [])) != 1
-        or h.get_content_type() != 'text/event-stream'
-        or h.get_all('Content-Encoding', []) not in (
-            [],
-            ['identity'],
-        )
-    ):
-        return False
 
     if encodings:
         return (
@@ -217,7 +223,7 @@ def framing_line(fp, budget):
 
 
 def blocks(r):
-    """Read SSE payload bytes while checking HTTP framing."""
+    """Read payload bytes while checking HTTP framing."""
     if not r.chunked:
         while block := r.read1(16384):
             yield block
@@ -291,10 +297,31 @@ def blocks(r):
         budget -= len(trailer) + 2
 
 
+def error_body(r):
+    """Only trust a complete body, even if a prefix is valid JSON."""
+    if r.status == 304 or not valid_framing(r):
+        return b''
+
+    if r.length is not None and r.length > LIMIT:
+        return b''
+
+    data = bytearray()
+    try:
+        for block in blocks(r):
+            if len(data) + len(block) > LIMIT:
+                return b''
+            data.extend(block)
+    except NETWORK:
+        return b''
+
+    return bytes(data)
+
+
 class Gateway(ThreadingHTTPServer):
-    def __init__(self, reg, *, port=None, factory=connect_to):
+    def __init__(self, reg, *, port=None, factory=connect_to, ledger=None):
         self.reg = reg
         self.factory = factory
+        self.ledger = ledger
 
         self.token = (
             secret(reg.token_env)
@@ -317,6 +344,7 @@ class Gateway(ThreadingHTTPServer):
             keys.append(self.token)
 
         reg.check_public(keys)
+        self.keys = tuple(keys)
 
         self.slots = threading.BoundedSemaphore(
             reg.global_limit
@@ -589,10 +617,18 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError, OverflowError):
             return 400, 'invalid_json'
 
+        with cancellation(self.connection) as cancelled:
+            return self.forward(sites, model, prefix, suffix, cancelled)
+
+    def forward(self, sites, model, prefix, suffix, cancelled):
+        reg = self.server.reg
         fits = False
         last = (503, 'unavailable')
 
         for site in sites:
+            if cancelled():
+                return 0, 'client_gone'
+
             mapped = json.dumps(
                 site.models[model],
                 ensure_ascii=False,
@@ -632,7 +668,9 @@ class Handler(BaseHTTPRequestHandler):
                 ticket,
                 site,
                 key,
+                site.models[model],
                 body,
+                cancelled,
             )
 
             if answer is not None:
@@ -645,13 +683,12 @@ class Handler(BaseHTTPRequestHandler):
 
         return last
 
-    def attempt(self, circuit, ticket, site, key, body):
+    def attempt(self, circuit, ticket, site, key, model, body, cancelled):
+        self.events = Events()
         status, code = 0, 'UNKNOWN'
 
         self.started = False
         self.confirmed_error = None
-
-        cancelled = threading.Event()
 
         try:
             with closing(
@@ -670,6 +707,8 @@ class Handler(BaseHTTPRequestHandler):
                     return 502, code
 
                 except (OSError, http.HTTPException):
+                    if cancelled():
+                        raise ClientGone from None
                     code = 'connect_failed'
                     return None
 
@@ -678,14 +717,8 @@ class Handler(BaseHTTPRequestHandler):
                 #
                 # Keep a reference to the connected socket.
                 # getresponse() may detach it from conn.
-                upstream = conn.sock
-
-                with watch(
-                    self.connection,
-                    upstream,
-                    cancelled,
-                ):
-                    if cancelled.is_set():
+                with watch(conn.sock, cancelled):
+                    if cancelled():
                         raise ClientGone
 
                     conn.request(
@@ -703,7 +736,8 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         response_cm = conn.getresponse()
                     except ValueError:
-                        return 502, 'bad_stream'
+                        code = 'bad_stream'
+                        return 502, code
                     with response_cm as response:
                         status = response.status
 
@@ -714,7 +748,7 @@ class Handler(BaseHTTPRequestHandler):
                         if code in HARD:
                             self.confirmed_error = code
 
-            if cancelled.is_set():
+            if cancelled():
                 raise ClientGone
 
             return reply, code
@@ -724,7 +758,7 @@ class Handler(BaseHTTPRequestHandler):
             return 0, code
 
         except NETWORK:
-            if cancelled.is_set():
+            if cancelled():
                 code = 'client_gone'
                 return 0, code
 
@@ -735,11 +769,24 @@ class Handler(BaseHTTPRequestHandler):
             ), code
 
         finally:
+            # A redirect cannot serve the stream. Keep the original
+            # status and classification for the client and ledger.
+            outcome = self.confirmed_error or code
+            if 300 <= status < 400 and outcome == 'http_error':
+                outcome = 'bad_stream'
+
             circuit.leave(
                 ticket,
                 status,
-                self.confirmed_error or code,
+                outcome,
             )
+
+            if self.server.ledger is not None:
+                try:
+                    self.server.ledger.record(site.name, model, status, code,
+                                              self.events.usage, self.server.keys + (key,))
+                except (sqlite3.Error, OSError, ValueError, OverflowError):
+                    LOG.error('usage_write_failed')
 
             LOG.info(
                 'site=%s status=%d result=%s',
@@ -758,16 +805,7 @@ class Handler(BaseHTTPRequestHandler):
             return 502, 'bad_stream'
 
         if status != 200:
-            try:
-                data = r.read(LIMIT + 1)
-
-            except NETWORK:
-                data = b''
-
-            return status, classify(
-                status,
-                data[:LIMIT],
-            )
+            return status, classify(status, error_body(r))
 
         if not valid_stream(r):
             return 502, 'bad_stream'
@@ -775,7 +813,7 @@ class Handler(BaseHTTPRequestHandler):
         return 0, self.stream(r)
 
     def stream(self, response):
-        events = Events()
+        events = self.events
 
         self.started = True
 
@@ -806,7 +844,9 @@ class Handler(BaseHTTPRequestHandler):
 
             # Preserve confirmed policy errors even if a later
             # HTTP chunk or downstream write fails.
-            if events.result in HARD:
+            if events.confirmed_error in HARD:
+                self.confirmed_error = events.confirmed_error
+            elif events.result in HARD:
                 self.confirmed_error = events.result
 
             try:

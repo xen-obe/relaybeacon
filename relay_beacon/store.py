@@ -1,10 +1,11 @@
 import json
+import re
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .state import finish, guard, unpack
+from .state import ensure, finish, guard, ids, unpack
 
 SCHEMA = {
     'runs': 'id INTEGER PRIMARY KEY, name TEXT, valid INTEGER, payload TEXT',
@@ -13,20 +14,35 @@ SCHEMA = {
     'post_slots': ('site TEXT NOT NULL, endpoint TEXT NOT NULL, '
                    'stamp REAL NOT NULL, base TEXT'),
 }
+INDEXES = {
+    'recent_checks': 'checks(site,endpoint,id)',
+    'snapshots': 'checks(site,endpoint,id) WHERE valid=1',
+    'slots_by_site': 'post_slots(site,endpoint,stamp)',
+}
 
 
 def utcnow():
     return datetime.now(timezone.utc)
 
 
+def _index_tokens(sql):
+    # The expected definitions use only unquoted identifiers, numbers and punctuation.
+    return re.findall(r'\w+|\S', sql.lower(), re.ASCII)
+
+
 def layout(db):
     if db.execute('PRAGMA application_id').fetchone()[0] != 0:
         raise sqlite3.DatabaseError
     version = db.execute('PRAGMA user_version').fetchone()[0]
-    objects = db.execute("SELECT type,name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'")
+    objects = db.execute("SELECT type,name,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'")
     tables = set()
-    for kind, name in objects:
+    for kind, name, sql in objects:
         if kind == 'index':
+            if name not in INDEXES or not sql:
+                raise sqlite3.DatabaseError
+            expected = f'CREATE INDEX {name} ON {INDEXES[name]}'
+            if _index_tokens(sql) != _index_tokens(expected):
+                raise sqlite3.DatabaseError
             continue
         if kind != 'table' or name not in SCHEMA:
             raise sqlite3.DatabaseError
@@ -75,14 +91,11 @@ def database(path, write):
                 db.execute('BEGIN IMMEDIATE')
                 if layout(db) < 2:
                     db.execute('CREATE TABLE checks(' + SCHEMA['checks'] + ')')
-                    db.execute('CREATE INDEX recent_checks ON checks(site,endpoint,id)')
-                    db.execute(
-                        'CREATE INDEX snapshots ON checks(site,endpoint,id) WHERE valid=1')
                     db.execute('PRAGMA user_version=2')
                 db.execute(
                     'CREATE TABLE IF NOT EXISTS post_slots(' + SCHEMA['post_slots'] + ')')
-                db.execute(
-                    'CREATE INDEX IF NOT EXISTS slots_by_site ON post_slots(site,endpoint,stamp)')
+                for name, definition in INDEXES.items():
+                    db.execute(f'CREATE INDEX IF NOT EXISTS {name} ON {definition}')
         elif version < 2:
             yield None
             return
@@ -108,6 +121,7 @@ def identity(site):
 
 
 def fetch(db, site, limit=1, valid=False, keys=()):
+    ensure(type(limit) is int and 1 <= limit <= 1000)
     if db is None:
         return []
     sql = 'SELECT valid,stamp,payload FROM checks WHERE site=? AND endpoint=?'
@@ -125,6 +139,10 @@ def current(db, site, keys):
 
 
 def reserve(db, site, models, keys):
+    ensure(ids(models))
+    if not models:
+        return 'no_catalog'
+    guard(models, keys)
     opt = site['post']
     with transaction(db, True):
         now = utcnow().timestamp()

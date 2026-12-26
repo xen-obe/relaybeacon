@@ -26,6 +26,23 @@
     },
     "pirten": {
       "access_mode": "monitor_only"
+    },
+    "openhands": {
+      "endpoint": "https://llm-proxy.app.all-hands.dev/v1",
+      "access_mode": "monitor_only",
+      "forwarding_allowed": false,
+      "allowed_protocols": [
+        "responses"
+      ],
+      "allowed_models": [
+        "REPLACE_WITH_CONFIRMED_MODEL"
+      ],
+      "model_map": {
+        "openhands-coding": "REPLACE_WITH_CONFIRMED_MODEL"
+      },
+      "policy_source": "",
+      "verified_at": null,
+      "concurrency": 1
     }
   }
 }

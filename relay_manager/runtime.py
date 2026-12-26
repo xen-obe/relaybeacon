@@ -75,6 +75,8 @@ class Circuit:
         self.state = 'CLOSED'
         self.failures = 0
         self.epoch = 0
+        self.sequence = 0
+        self.latest_failure = 0
         self.until = 0
 
     def enter(self):
@@ -91,7 +93,8 @@ class Circuit:
             if self.state == 'OPEN':
                 self.state = 'HALF_OPEN'
 
-            return self.epoch
+            self.sequence += 1
+            return self.epoch, self.sequence
 
     def leave(self, ticket, status, code):
         with self.lock:
@@ -108,7 +111,8 @@ class Circuit:
 
             # Older successes and temporary failures must not
             # override a newer circuit decision.
-            if ticket != self.epoch:
+            epoch, sequence = ticket
+            if epoch != self.epoch:
                 return
 
             if code == 'client_gone':
@@ -134,11 +138,17 @@ class Circuit:
             )
 
             if not (limited or failed):
+                # A late success cannot clear failures from newer requests.
+                if sequence < self.latest_failure:
+                    return
+
                 self.state = 'CLOSED'
                 self.failures = 0
+                self.latest_failure = 0
                 self.until = 0
                 return
 
+            self.latest_failure = max(self.latest_failure, sequence)
             self.failures += 1
 
             if (

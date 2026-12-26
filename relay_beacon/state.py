@@ -4,6 +4,8 @@ from datetime import datetime, timedelta
 from .config import contains_key, loads, valid_id
 
 HEALTH = ('healthy', 'degraded', 'down')
+POST_SKIP_REASONS = ('no_catalog', 'no_save', 'deadline', 'baseline', 'unchanged',
+                     'already_reserved', 'daily_limit', 'hourly_limit')
 
 
 def guard(value, keys):
@@ -35,6 +37,18 @@ def ids(value):
             and value == sorted(set(value)))
 
 
+def _status(row, last_post):
+    if row['models'] is None:
+        return 2, row['get']['result']
+    if row['missing']:
+        return 2, 'missing_required_models'
+    if not row['models']:
+        return 1, 'empty_models'
+    if last_post and last_post['result'] != 'ok':
+        return 1, 'probe_failed'
+    return 0, 'ok'
+
+
 def unpack(site, flag, stamp, payload, keys):
     try:
         ensure(isinstance(payload, str))
@@ -42,20 +56,20 @@ def unpack(site, flag, stamp, payload, keys):
         guard(r, keys)
         ensure(isinstance(r, dict) and r['name'] == site['name']
                and r['endpoint'] == site['endpoint'] and r['time'] == stamp)
-        timestamp(stamp)
+        checked_at = timestamp(stamp)
         models = r['models']
         ensure(flag == int(models is not None) and r['saved'] is True
                and type(r['baseline']) is bool)
-        ensure(type(r['exit_code']) is int and 0 <= r['exit_code'] <= 2
-               and r['health'] == HEALTH[r['exit_code']]
-               and valid_id(r['category'], ()))
+        code = r['exit_code']
+        ensure(type(code) is int and 0 <= code < len(HEALTH) and r['health'] == HEALTH[code])
         ensure(isinstance(r['get'], dict) and valid_id(r['get']['result'], ()))
         ensure(r['post'] is None or (isinstance(r['post'], dict)
                                     and valid_id(r['post']['result'], ())))
+        skip = r.get('post_skip')
+        ensure(skip is None or (r['post'] is None and skip in POST_SKIP_REASONS))
         ensure(r['probe'] in (None, 'chat', 'responses', 'models'))
         if models is None:
             ensure(r['count'] is None and r['missing'] is None and not r['baseline']
-                   and r['exit_code'] == 2
                    and r['get']['result'] not in ('ok', 'empty_models'))
         else:
             ensure(ids(models) and type(r['count']) is int
@@ -71,15 +85,24 @@ def unpack(site, flag, stamp, payload, keys):
             ensure(ids(d['added']) and ids(d['removed'])
                    and set(d['added']) <= set(models)
                    and not set(d['removed']).intersection(models))
-        if r.get('last_post') is not None:
-            last = r['last_post']
+        last = r.get('last_post')
+        if last is not None:
             timestamp(last['time'])
             ensure(last['kind'] in ('chat', 'responses')
                    and valid_id(last['model'], ())
                    and valid_id(last['result'], ()))
-        if 'last_notified' in r:
-            timestamp(r['last_notified'])
-            ensure(type(r['notify']) is bool)
+        if 'last_post' in r and r['post'] is not None:
+            ensure(last is not None and last['result'] == r['post']['result'])
+        status = code, r['category']
+        # Legacy rows without either POST result cannot rule out a prior failure.
+        if 'last_post' not in r and r['post'] is None and models and not r['missing']:
+            ensure(status in ((0, 'ok'), (1, 'probe_failed')))
+        else:
+            ensure(status == _status(r, last or r['post']))
+        if 'last_notified' in r or 'notify' in r:
+            notified_at = timestamp(r['last_notified'])
+            ensure(type(r['notify']) is bool
+                   and (not r['notify'] or notified_at == checked_at))
         if r['probe'] != 'models':
             r['legacy_post_kind'] = r['probe']
             r['probe'] = 'models'
@@ -108,17 +131,7 @@ def finish(row, site, previous, latest, now, write, cooldown):
         elif old and old['kind'] == opt['kind'] and old['model'] == opt['model']:
             last = old
     row['last_post'] = last
-    category = row['get']['result']
-    if models is None:
-        code = 2
-    elif row['missing']:
-        code, category = 2, 'missing_required_models'
-    elif not models:
-        code = 1
-    elif last and last['result'] != 'ok':
-        code, category = 1, 'probe_failed'
-    else:
-        code = 0
+    code, category = _status(row, last)
     row.update(exit_code=code, category=category, health=HEALTH[code])
 
     changed = latest is None or any(

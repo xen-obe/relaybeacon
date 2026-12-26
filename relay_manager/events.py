@@ -4,10 +4,12 @@ import re
 from relay_beacon.config import loads
 
 from .large_json import Projection
-from .runtime import known_error
+from .ledger import tokens
+from .runtime import HARD, known_error
 
 
 LIMIT = 65536
+EMPTY_USAGE = (None, None, None)
 
 TERMINAL = (
     'response.completed',
@@ -28,6 +30,9 @@ class Events:
 
     def __init__(self):
         self.result = None
+        self.terminal = None
+        self.confirmed_error = None
+        self.usage = EMPTY_USAGE
 
         self.bom = b''
         self.cr = False
@@ -38,7 +43,7 @@ class Events:
         self.reset()
 
     def reset(self):
-        self.event = ''
+        self.event = bytearray()
         self.data = bytearray()
 
         self.has_data = False
@@ -47,9 +52,6 @@ class Events:
 
     def feed(self, block):
         for start in range(0, len(block), 16384):
-            if self.result:
-                break
-
             self.lines(
                 block[start:start + 16384]
             )
@@ -87,9 +89,6 @@ class Events:
                 True,
             )
 
-            if self.result:
-                return
-
             pos = match.end()
 
         if pos < len(block):
@@ -99,6 +98,8 @@ class Events:
         if self.continuation is not None:
             if self.continuation == 'data':
                 self.append(part)
+            elif self.continuation == 'event':
+                self.append_name(part)
 
             if end:
                 self.continuation = None
@@ -126,18 +127,14 @@ class Events:
         payload = payload.removeprefix(b' ')
 
         if not end:
-            self.continuation = (
-                'data'
-                if field == b'data'
-                else 'skip'
-            )
+            self.continuation = {
+                b'data': 'data',
+                b'event': 'event',
+            }.get(field, 'skip')
 
         if field == b'event':
-            self.event = (
-                payload.decode('ascii', 'replace')
-                if end
-                else '?'
-            )
+            self.event = bytearray()
+            self.append_name(payload)
 
         elif field == b'data':
             if self.has_data:
@@ -145,6 +142,13 @@ class Events:
 
             self.has_data = True
             self.append(payload)
+
+    def append_name(self, chunk):
+        if self.event is not None:
+            if len(self.event) + len(chunk) > LIMIT:
+                self.event = None
+            else:
+                self.event.extend(chunk)
 
     def append(self, chunk):
         if self.invalid:
@@ -171,7 +175,15 @@ class Events:
             self.data.clear()
 
     def dispatch(self):
-        named = self.event
+        if self.event is None:
+            self.result = 'UNKNOWN'
+            return
+
+        try:
+            named = self.event.decode('utf-8')
+        except UnicodeDecodeError:
+            self.result = 'UNKNOWN'
+            return
 
         if not self.has_data:
             if named in TERMINAL:
@@ -184,11 +196,12 @@ class Events:
             and self.large is None
             and self.data.strip() == b'[DONE]'
         ):
-            self.result = (
-                'UNKNOWN'
-                if named in TERMINAL
-                else 'ok'
-            )
+            # A trailing marker cannot repair or replace an earlier result.
+            if named in TERMINAL:
+                self.result = 'UNKNOWN'
+            elif self.result is None:
+                self.terminal = '[DONE]'
+                self.result = 'ok'
 
             return
 
@@ -217,30 +230,34 @@ class Events:
 
         actual = obj.get('type')
 
-        if (
-            named in TERMINAL
-            and 'type' in obj
-            and actual != named
-        ):
-            self.result = 'UNKNOWN'
-            return
-
-        if (
-            actual in TERMINAL
-            and named
-            and named != actual
-        ):
+        if named and 'type' in obj and named != actual:
             self.result = 'UNKNOWN'
             return
 
         kind = named or actual
 
-        if kind == 'response.completed':
-            self.result = 'ok'
+        if kind not in TERMINAL:
+            return
 
-        elif kind in TERMINAL:
-            self.result = (
+        # Keep the last reported snapshot and any confirmed permanent
+        # error even when conflicting terminals make the stream ambiguous.
+        usage = tokens(obj)
+        if usage != EMPTY_USAGE:
+            self.usage = usage
+
+        if kind == 'response.completed':
+            result = 'ok'
+        else:
+            result = (
                 known_error(obj.get('response'))
                 or known_error(obj)
                 or kind
             )
+            if result in HARD:
+                self.confirmed_error = result
+
+        if self.result is None:
+            self.terminal = kind
+            self.result = result
+        elif self.terminal != kind or self.result != result:
+            self.result = 'UNKNOWN'

@@ -3,6 +3,7 @@
 import codecs
 
 from relay_beacon.config import loads
+from .ledger import FIELDS as TOKEN_FIELDS
 
 
 WS = ' \t\r\n'
@@ -14,7 +15,7 @@ FIELDS = (
     'response',
 )
 
-MAX_DEPTH = 128
+MAX_DEPTH = 128  # Inclusive, with the root value at depth zero.
 MAX_STRING_PARTS = 256
 MAX_ATOM = 512
 
@@ -27,17 +28,22 @@ def nonspace(c):
 
 
 def string():
-    """Read a JSON string after its opening quote."""
-    raw = ['"']
+    """Read a key or value after its opening quote.
+
+    Each unescaped character or complete escape counts as one part.
+    Strings exceeding MAX_STRING_PARTS are fully validated but project
+    to '' so a truncated prefix cannot match a known key or value.
+    """
+    raw = []
 
     while True:
         c = yield
 
         if c == '"':
-            if len(raw) > MAX_STRING_PARTS:
+            if raw is None:
                 return ''
 
-            return loads(''.join(raw) + '"')
+            return loads('"' + ''.join(raw) + '"')
 
         if c < ' ':
             raise ValueError
@@ -59,13 +65,14 @@ def string():
 
                     c += digit
 
-        # Continue validating arbitrarily long strings without
-        # retaining their complete content.
-        if len(raw) <= MAX_STRING_PARTS:
-            raw.append(c)
+        if raw is not None:
+            if len(raw) == MAX_STRING_PARTS:
+                raw = None
+            else:
+                raw.append(c)
 
 
-def value(c, depth):
+def value(c, depth, usage=False):
     """Return a bounded projection and the next input character."""
     if depth > MAX_DEPTH:
         raise ValueError
@@ -87,9 +94,7 @@ def value(c, depth):
             atom.append(c)
             c = yield
 
-        loads(''.join(atom))
-
-        return None, c
+        return loads(''.join(atom)), c
 
     mapping = c == '{'
     end = '}' if mapping else ']'
@@ -114,14 +119,16 @@ def value(c, depth):
             child, c = yield from value(
                 c,
                 depth + 1,
+                mapping and depth <= 1 and key == 'usage',
             )
 
-            # Retain only fields needed by the SSE classifier.
-            # Array contents and unrelated output are discarded.
+            # Check duplicates only for retained fields so unrelated
+            # keys cannot grow the projection without bound.
             if (
                 mapping
                 and depth <= 2
-                and key in FIELDS
+                and (key in FIELDS or (depth <= 1 and key == 'usage')
+                     or (usage and key in TOKEN_FIELDS))
             ):
                 if key in result:
                     raise ValueError

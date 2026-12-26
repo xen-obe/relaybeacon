@@ -11,6 +11,8 @@ from pathlib import Path
 from relay_beacon.config import loads, require
 
 from .gateway import Gateway
+from .ledger import DEFAULT, Ledger, summary
+from .panel import Panel, credentials
 from .registry import recommend, registry
 
 
@@ -109,7 +111,14 @@ def main(argv=None):
         required=True,
     )
 
-    sub.add_parser('serve')
+    serve = sub.add_parser('serve')
+    panel = sub.add_parser('panel')
+    panel.add_argument('--port', type=int, default=8766)
+    panel.add_argument('--db', default='relay_beacon.sqlite3')
+    usage = sub.add_parser('usage')
+    usage.add_argument('--by', choices=('day', 'model'))
+    for command in (serve, panel, usage):
+        command.add_argument('--usage-db', default=DEFAULT)
     sub.add_parser('status')
 
     rec = sub.add_parser('recommend')
@@ -158,7 +167,17 @@ def main(argv=None):
                 format='%(message)s',
             )
 
-            with Gateway(reg) as server:
+            with Gateway(reg, ledger=Ledger(args.usage_db)) as server:
+                server.serve_forever()
+
+        elif args.cmd == 'usage':
+            totals = summary(args.usage_db, credentials(reg))
+            print(json.dumps(totals[args.by] if args.by else totals))
+
+        elif args.cmd == 'panel':
+            require(1 <= args.port <= 65535, 'port')
+            with Panel(reg, args.port, args.db, args.usage_db) as server:
+                print(f'http://127.0.0.1:{server.server_port}/', flush=True)
                 server.serve_forever()
 
         elif args.cmd == 'recommend':

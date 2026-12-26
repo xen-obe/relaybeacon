@@ -1888,3 +1888,24 @@ class Integration(Case):
             'silent_headers',
             half=True,
         )
+
+
+class LedgerPanel(unittest.TestCase):
+    def test_ledger_summary_and_panel(self):
+        import tempfile, os
+        from relay_manager.ledger import Ledger, summary
+        with tempfile.TemporaryDirectory() as d:
+            led = Ledger(os.path.join(d, 'u.sqlite3'))
+            led.record('alpha', 'm1', 200, 'ok', (10, 5, 15))
+            led.record('beta', 'm1', 429, 'rate_limited', (None, None, None))
+            rows = summary(os.path.join(d, 'u.sqlite3'))['model']
+            self.assertEqual(rows[0]['requests'], 2)
+            self.assertEqual(rows[0]['total_tokens'], 15)
+
+    def test_events_confirmed_error(self):
+        from relay_manager.events import Events
+        e = Events()
+        e.feed(b'event: response.completed\ndata: {"type":"response.completed"}\n\n')
+        e.feed(b'event: response.failed\ndata: {"type":"response.failed","response":{"error":{"code":"invalid_api_key"}}}\n\n')
+        self.assertEqual(e.result, 'UNKNOWN')
+        self.assertEqual(e.confirmed_error, 'invalid_key')
