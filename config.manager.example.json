@@ -1,0 +1,46 @@
+{
+  "port": 8765,
+  "local_token_env": "RELAY_LOCAL_TOKEN",
+  "global_limit": 8,
+  "max_body_bytes": 1048576,
+  "timeout_seconds": 60,
+  "failure_threshold": 3,
+  "cooldown_seconds": 30,
+  "providers": {
+    "relay-a": {
+      "endpoint": "https://relay-a.example.com/v1",
+      "access_mode": "monitor_only",
+      "forwarding_allowed": false,
+      "allowed_protocols": [
+        "responses"
+      ],
+      "allowed_models": [
+        "upstream-model"
+      ],
+      "model_map": {
+        "coding": "upstream-model"
+      },
+      "authorization": [],
+      "concurrency": 1
+    },
+    "pirten": {
+      "access_mode": "monitor_only"
+    },
+    "openhands": {
+      "endpoint": "https://llm-proxy.app.all-hands.dev/v1",
+      "access_mode": "monitor_only",
+      "forwarding_allowed": false,
+      "allowed_protocols": [
+        "responses"
+      ],
+      "allowed_models": [
+        "REPLACE_WITH_CONFIRMED_MODEL"
+      ],
+      "model_map": {
+        "openhands-coding": "REPLACE_WITH_CONFIRMED_MODEL"
+      },
+      "authorization": [],
+      "concurrency": 1
+    }
+  }
+}

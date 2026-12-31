@@ -1,0 +1,63 @@
+plugins {
+    id "com.android.application"
+    id "org.jetbrains.kotlin.android"
+    id "com.chaquo.python"
+}
+
+dependencies {
+    implementation "androidx.core:core:1.13.1" // FileProvider for the selected Markdown file
+}
+
+android {
+    namespace "org.relaybeacon.android"
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "org.relaybeacon.android"
+        minSdk 26
+        targetSdk 34
+        versionCode 2
+        versionName "1.0.0"
+        ndk { abiFilters "arm64-v8a", "armeabi-v7a", "x86_64" }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+// Never add the repository root to Python's source sets: it may contain local
+// credentials, databases and logs. Stage only the modules imported by the app.
+def coreDir = layout.buildDirectory.dir("generated/relayCore")
+def stageBeaconCore = tasks.register("stageBeaconCore", Sync) {
+    from(rootProject.file("..")) {
+        include "relay_beacon/__init__.py", "relay_beacon/config.py",
+                "relay_beacon/probe.py", "relay_beacon/state.py",
+                "relay_beacon/experiment.py", "relay_beacon/experiments_token.py",
+                "relay_beacon/experiments_consistency.py",
+                "relay_beacon/experiments_protocol.py", "relay_beacon/experiments_catalog.py",
+                "relay_beacon/experiments_params_sse.py",
+                "relay_manager/__init__.py", "relay_manager/risk.py", "relay_manager/report.py",
+                "relay_manager/reconcile.py", "relay_manager/ledger.py"
+    }
+    into(coreDir)
+}
+
+tasks.configureEach {
+    if (name.endsWith("PythonSources") || name == "preBuild") {
+        dependsOn(stageBeaconCore)
+    }
+}
+
+chaquopy {
+    sourceSets {
+        getByName("main") {
+            srcDir(coreDir.get().asFile)
+        }
+    }
+    defaultConfig {
+        version "3.11"
+    }
+}
